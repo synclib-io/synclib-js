@@ -1,0 +1,327 @@
+import { SynclibDatabase } from './database';
+import { SynclibException } from './types';
+import {
+  isInitialized,
+  buildSortedJson,
+  rowHash as wasmRowHash,
+  blockHash as wasmBlockHash,
+  merkleRoot as wasmMerkleRoot,
+  fallback,
+} from './synclib_hash';
+
+/**
+ * Default number of rows per block for Merkle tree computation
+ */
+export const DEFAULT_BLOCK_SIZE = 100;
+
+/**
+ * Merkle tree info for a table
+ */
+export interface MerkleInfo {
+  rootHash: string;
+  blockCount: number;
+  rowCount: number;
+}
+
+/**
+ * Block hash result with row count
+ */
+export interface BlockHashResult {
+  hash: string;
+  rowCount: number;
+}
+
+/**
+ * MerkleComputer - Computes Merkle tree hashes for database tables
+ *
+ * This class provides methods to compute row hashes, block hashes,
+ * and Merkle roots for efficient sync integrity checking.
+ *
+ * Uses the shared synclib_hash library (WASM when available, fallback otherwise)
+ * for cross-platform consistency with C, Elixir, and Dart implementations.
+ *
+ * Hash format: SHA256(row_id + '|' + sorted_json(row_data))
+ */
+export class MerkleComputer {
+  private db: SynclibDatabase;
+
+  /**
+   * Columns to skip in hash computation (e.g., JSONB columns).
+   * Changes to these columns are reflected in last_modified_ms instead.
+   */
+  private skipColumns: string[];
+
+  constructor(db: SynclibDatabase, skipColumns: string[] = ['document']) {
+    this.db = db;
+    this.skipColumns = skipColumns;
+  }
+
+  /**
+   * Build sorted JSON from a row object using the shared hash library.
+   */
+  private getSortedJson(row: Record<string, any>): string {
+    return buildSortedJson(row, this.skipColumns);
+  }
+
+  /**
+   * Compute row hash using WASM or fallback.
+   */
+  private async computeRowHash(rowId: string, sortedJson: string): Promise<string> {
+    if (isInitialized()) {
+      return wasmRowHash(rowId, sortedJson);
+    }
+    return fallback.rowHash(rowId, sortedJson);
+  }
+
+  /**
+   * Compute block hash using WASM or fallback.
+   */
+  private async computeBlockHash(rowHashes: string[]): Promise<string> {
+    if (isInitialized()) {
+      return wasmBlockHash(rowHashes);
+    }
+    return fallback.blockHash(rowHashes);
+  }
+
+  /**
+   * Build merkle root using WASM or fallback.
+   */
+  private async computeMerkleRoot(blockHashes: string[]): Promise<string> {
+    if (isInitialized()) {
+      return wasmMerkleRoot(blockHashes);
+    }
+    return fallback.merkleRoot(blockHashes);
+  }
+
+  /**
+   * Compute hash for a single row
+   *
+   * Format: SHA256(row_id + '|' + sorted_json(row_data))
+   *
+   * @param tableName - Name of the table
+   * @param rowId - Primary key value of the row
+   * @param primaryKeyColumn - Name of the primary key column (default: 'id')
+   * @returns Hex-encoded SHA256 hash
+   */
+  async rowHash(
+    tableName: string,
+    rowId: string,
+    primaryKeyColumn: string = 'id'
+  ): Promise<string> {
+    // Query the row
+    const rows = this.db.read(
+      `SELECT * FROM ${tableName} WHERE ${primaryKeyColumn} = '${rowId}'`
+    );
+
+    if (rows.length === 0) {
+      throw new SynclibException(`Row not found: ${tableName}.${rowId}`);
+    }
+
+    const row = rows[0];
+    const sortedJson = this.getSortedJson(row);
+    return this.computeRowHash(rowId, sortedJson);
+  }
+
+  /**
+   * Compute hash for a block of rows
+   *
+   * Rows are ordered by primary key and combined: SHA256(hash1 + hash2 + ...)
+   *
+   * @param tableName - Name of the table
+   * @param blockIndex - Zero-based block index
+   * @param blockSize - Number of rows per block
+   * @param primaryKeyColumn - Name of the primary key column (default: 'id')
+   * @returns Block hash result with hash and row count
+   */
+  async blockHash(
+    tableName: string,
+    blockIndex: number,
+    blockSize: number = DEFAULT_BLOCK_SIZE,
+    primaryKeyColumn: string = 'id',
+    hashColumns?: string[]
+  ): Promise<BlockHashResult> {
+    const offset = blockIndex * blockSize;
+
+    // When hashColumns is set, SELECT only id + those columns (very fast)
+    // Otherwise SELECT * (existing behavior)
+    let selectSql: string;
+    if (hashColumns) {
+      const cols = [primaryKeyColumn, ...hashColumns].join(', ');
+      selectSql = `SELECT ${cols} FROM ${tableName} WHERE deleted_at IS NULL ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;
+    } else {
+      selectSql = `SELECT * FROM ${tableName} ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;
+    }
+
+    const rows = this.db.read(selectSql);
+
+    if (rows.length === 0) {
+      return { hash: '', rowCount: 0 };
+    }
+
+    // Compute hash for each row
+    const rowHashes: string[] = [];
+    for (const row of rows) {
+      const rowId = String(row[primaryKeyColumn]);
+      // When using hashColumns, skip the skipColumns filter (row already has only the right columns)
+      const sortedJson = hashColumns ? buildSortedJson(row, []) : this.getSortedJson(row);
+      const hash = await this.computeRowHash(rowId, sortedJson);
+      rowHashes.push(hash);
+    }
+
+    // Compute block hash from row hashes
+    const hash = await this.computeBlockHash(rowHashes);
+    return { hash, rowCount: rows.length };
+  }
+
+  /**
+   * Compute Merkle root for a table
+   *
+   * @param tableName - Name of the table
+   * @param blockSize - Number of rows per block (default: 100)
+   * @param primaryKeyColumn - Name of the primary key column (default: 'id')
+   * @returns Merkle info with root hash, block count, and row count
+   */
+  async merkleRoot(
+    tableName: string,
+    blockSize: number = DEFAULT_BLOCK_SIZE,
+    primaryKeyColumn: string = 'id',
+    hashColumns?: string[]
+  ): Promise<MerkleInfo> {
+    // Get total row count
+    const countResult = this.db.read(`SELECT COUNT(*) as count FROM ${tableName}`);
+    const rowCount = (countResult[0]?.count as number) || 0;
+
+    if (rowCount === 0) {
+      return {
+        rootHash: '',
+        blockCount: 0,
+        rowCount: 0,
+      };
+    }
+
+    // Calculate number of blocks
+    const blockCount = Math.ceil(rowCount / blockSize);
+
+    // Get all block hashes
+    const blockHashes: string[] = [];
+    for (let i = 0; i < blockCount; i++) {
+      const result = await this.blockHash(tableName, i, blockSize, primaryKeyColumn, hashColumns);
+      blockHashes.push(result.hash);
+    }
+
+    // Build Merkle root from block hashes
+    const rootHash = await this.computeMerkleRoot(blockHashes);
+
+    return {
+      rootHash,
+      blockCount,
+      rowCount,
+    };
+  }
+
+  /**
+   * Get all block hashes for a table
+   *
+   * @param tableName - Name of the table
+   * @param blockSize - Number of rows per block (default: 100)
+   * @param primaryKeyColumn - Name of the primary key column (default: 'id')
+   * @returns Array of block hashes
+   */
+  async merkleBlockHashes(
+    tableName: string,
+    blockSize: number = DEFAULT_BLOCK_SIZE,
+    primaryKeyColumn: string = 'id',
+    hashColumns?: string[]
+  ): Promise<string[]> {
+    // Get total row count
+    const countResult = this.db.read(`SELECT COUNT(*) as count FROM ${tableName}`);
+    const rowCount = (countResult[0]?.count as number) || 0;
+
+    if (rowCount === 0) {
+      return [];
+    }
+
+    // Calculate number of blocks
+    const blockCount = Math.ceil(rowCount / blockSize);
+
+    // Get all block hashes
+    const blockHashes: string[] = [];
+    for (let i = 0; i < blockCount; i++) {
+      const result = await this.blockHash(tableName, i, blockSize, primaryKeyColumn, hashColumns);
+      blockHashes.push(result.hash);
+    }
+
+    return blockHashes;
+  }
+
+  /**
+   * Get row IDs in a specific block
+   *
+   * @param tableName - Name of the table
+   * @param blockIndex - Zero-based block index
+   * @param blockSize - Number of rows per block (default: 100)
+   * @param primaryKeyColumn - Name of the primary key column (default: 'id')
+   * @returns Array of row IDs
+   */
+  getBlockRowIds(
+    tableName: string,
+    blockIndex: number,
+    blockSize: number = DEFAULT_BLOCK_SIZE,
+    primaryKeyColumn: string = 'id'
+  ): string[] {
+    const offset = blockIndex * blockSize;
+
+    const rows = this.db.read(
+      `SELECT ${primaryKeyColumn} FROM ${tableName} ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`
+    );
+
+    return rows.map((row) => String(row[primaryKeyColumn]));
+  }
+
+  /**
+   * Compare Merkle roots between local and remote
+   *
+   * @param tableName - Name of the table
+   * @param remoteRootHash - Root hash from remote
+   * @param blockSize - Number of rows per block
+   * @returns True if roots match
+   */
+  async compareRoots(
+    tableName: string,
+    remoteRootHash: string,
+    blockSize: number = DEFAULT_BLOCK_SIZE
+  ): Promise<boolean> {
+    const localInfo = await this.merkleRoot(tableName, blockSize);
+    return localInfo.rootHash === remoteRootHash;
+  }
+
+  /**
+   * Find differing blocks between local and remote
+   *
+   * @param tableName - Name of the table
+   * @param remoteBlockHashes - Block hashes from remote
+   * @param blockSize - Number of rows per block
+   * @returns Array of block indices that differ
+   */
+  async findDifferingBlocks(
+    tableName: string,
+    remoteBlockHashes: string[],
+    blockSize: number = DEFAULT_BLOCK_SIZE
+  ): Promise<number[]> {
+    const localBlockHashes = await this.merkleBlockHashes(tableName, blockSize);
+    const differingBlocks: number[] = [];
+
+    const maxBlocks = Math.max(localBlockHashes.length, remoteBlockHashes.length);
+
+    for (let i = 0; i < maxBlocks; i++) {
+      const localHash = localBlockHashes[i] || '';
+      const remoteHash = remoteBlockHashes[i] || '';
+
+      if (localHash !== remoteHash) {
+        differingBlocks.push(i);
+      }
+    }
+
+    return differingBlocks;
+  }
+}

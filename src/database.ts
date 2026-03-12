@@ -1,0 +1,532 @@
+import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
+import type {
+  Change,
+  SynclibConfig,
+  SynclibOperation,
+  WriteOptions,
+  ApplyRemoteOptions,
+} from './types';
+import { SynclibException } from './types';
+
+/**
+ * SynclibDatabase - SQLite database with automatic change tracking
+ *
+ * This class provides a wrapper around sql.js that automatically tracks
+ * all write operations for syncing across devices/clients.
+ */
+export class SynclibDatabase {
+  private db: SqlJsDatabase | null = null;
+  private config: SynclibConfig;
+  private inBulkMode = false;
+  private static sqlJsInstance: any = null;
+
+  // Local change listeners for reactive notifications
+  private localChangeListeners = new Set<(change: Change) => void>();
+
+  private constructor(config: SynclibConfig) {
+    this.config = config;
+  }
+
+  /**
+   * Open a database connection
+   *
+   * @param config - Database configuration
+   * @returns Promise resolving to a SynclibDatabase instance
+   */
+  static async open(config: SynclibConfig): Promise<SynclibDatabase> {
+    const instance = new SynclibDatabase(config);
+    await instance.initialize();
+    return instance;
+  }
+
+  /**
+   * Initialize the database and create required tables
+   */
+  private async initialize(): Promise<void> {
+    // Initialize sql.js if not already done
+    if (!SynclibDatabase.sqlJsInstance) {
+      SynclibDatabase.sqlJsInstance = await initSqlJs({
+        locateFile: (file) => {
+          if (this.config.wasmUrl) {
+            return this.config.wasmUrl;
+          }
+          return `https://sql.js.org/dist/${file}`;
+        },
+      });
+    }
+
+    // Try to load existing database from IndexedDB
+    const savedDb = await this.loadFromIndexedDB();
+
+    if (savedDb) {
+      this.db = new SynclibDatabase.sqlJsInstance.Database(savedDb);
+    } else {
+      this.db = new SynclibDatabase.sqlJsInstance.Database();
+    }
+
+    // Create synclib tables if they don't exist
+    // Note: Using table_name instead of "table" to avoid SQLite reserved keyword issues
+    this.exec(`
+      CREATE TABLE IF NOT EXISTS _synclib_changes (
+        seqnum INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name TEXT NOT NULL,
+        rowId TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        data TEXT,
+        synced INTEGER DEFAULT 0
+      )
+    `);
+
+    this.exec(`
+      CREATE TABLE IF NOT EXISTS _synclib_metadata (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    `);
+
+    // Save to IndexedDB after initialization
+    await this.saveToIndexedDB();
+  }
+
+  /**
+   * Load database from IndexedDB
+   */
+  private async loadFromIndexedDB(): Promise<Uint8Array | null> {
+    if (typeof window === 'undefined' || !window.indexedDB) {
+      return null;
+    }
+
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open('synclib_databases', 1);
+
+      request.onerror = () => reject(request.error);
+
+      request.onupgradeneeded = (event) => {
+        const db = (event.target as IDBOpenDBRequest).result;
+        if (!db.objectStoreNames.contains('databases')) {
+          db.createObjectStore('databases');
+        }
+      };
+
+      request.onsuccess = () => {
+        const db = request.result;
+        const transaction = db.transaction(['databases'], 'readonly');
+        const store = transaction.objectStore('databases');
+        const getRequest = store.get(this.config.databaseName);
+
+        getRequest.onsuccess = () => {
+          resolve(getRequest.result || null);
+        };
+
+        getRequest.onerror = () => reject(getRequest.error);
+      };
+    });
+  }
+
+  /**
+   * Save database to IndexedDB
+   */
+  private async saveToIndexedDB(): Promise<void> {
+    if (typeof window === 'undefined' || !window.indexedDB || !this.db) {
+      return;
+    }
+
+    const data = this.db.export();
+
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open('synclib_databases', 1);
+
+      request.onerror = () => reject(request.error);
+
+      request.onupgradeneeded = (event) => {
+        const db = (event.target as IDBOpenDBRequest).result;
+        if (!db.objectStoreNames.contains('databases')) {
+          db.createObjectStore('databases');
+        }
+      };
+
+      request.onsuccess = () => {
+        const db = request.result;
+        const transaction = db.transaction(['databases'], 'readwrite');
+        const store = transaction.objectStore('databases');
+        const putRequest = store.put(data, this.config.databaseName);
+
+        putRequest.onsuccess = () => resolve();
+        putRequest.onerror = () => reject(putRequest.error);
+      };
+    });
+  }
+
+  /**
+   * Ensure database is open
+   */
+  private ensureOpen(): void {
+    if (!this.db) {
+      throw new SynclibException('Database is not open');
+    }
+  }
+
+  /**
+   * Execute SQL without change tracking (for DDL, schema changes, etc.)
+   *
+   * @param sql - SQL statement to execute
+   */
+  exec(sql: string): void {
+    this.ensureOpen();
+    try {
+      this.db!.run(sql);
+    } catch (error) {
+      throw new SynclibException(`Exec failed: ${error}`);
+    }
+  }
+
+  /**
+   * Execute a read query
+   *
+   * @param sql - SQL SELECT statement
+   * @param params - Optional bind parameters for the query
+   * @returns Array of result rows
+   */
+  read(sql: string, params?: any[]): Array<Record<string, any>> {
+    this.ensureOpen();
+    try {
+      const results: Array<Record<string, any>> = [];
+      const stmt = this.db!.prepare(sql);
+
+      if (params && params.length > 0) {
+        stmt.bind(params);
+      }
+
+      while (stmt.step()) {
+        const row = stmt.getAsObject();
+        results.push(row);
+      }
+
+      stmt.free();
+      return results;
+    } catch (error) {
+      throw new SynclibException(`Read failed: ${error}`);
+    }
+  }
+
+  /**
+   * Execute a write operation with change tracking
+   *
+   * @param options - Write operation options
+   */
+  async write(options: WriteOptions): Promise<void> {
+    this.ensureOpen();
+
+    const { tableName, rowId, operation, sql, params, data } = options;
+
+    try {
+      // Execute the SQL
+      if (params && params.length > 0) {
+        this.db!.run(sql, params);
+      } else {
+        this.db!.run(sql);
+      }
+
+      // Record the change
+      this.db!.run(
+        `INSERT INTO _synclib_changes (table_name, rowId, operation, data, synced)
+         VALUES (?, ?, ?, ?, 0)`,
+        [tableName, rowId, operation, data || null]
+      );
+
+      // Save to IndexedDB
+      await this.saveToIndexedDB();
+
+      // Notify listeners of the local change
+      const change: Change = {
+        seqnum: 0, // Actual seqnum assigned by SQLite, not easily retrievable here
+        tableName,
+        rowId,
+        operation,
+        data: data ?? null,
+      };
+      for (const listener of this.localChangeListeners) {
+        listener(change);
+      }
+    } catch (error) {
+      throw new SynclibException(`Write failed: ${error}`);
+    }
+  }
+
+  /**
+   * Apply a remote change without creating a local change record
+   *
+   * @param options - Apply remote options
+   */
+  async applyRemote(options: ApplyRemoteOptions): Promise<void> {
+    this.ensureOpen();
+
+    const { sql, params } = options;
+
+    try {
+      // Execute the SQL without tracking
+      if (params && params.length > 0) {
+        this.db!.run(sql, params);
+      } else {
+        this.db!.run(sql);
+      }
+
+      // Save to IndexedDB
+      await this.saveToIndexedDB();
+    } catch (error) {
+      throw new SynclibException(`Apply remote failed: ${error}`);
+    }
+  }
+
+  /**
+   * Get pending changes that haven't been synced
+   *
+   * @param limit - Maximum number of changes to retrieve (default: 100)
+   * @returns Array of pending changes
+   */
+  getPendingChanges(limit: number = 100): Change[] {
+    this.ensureOpen();
+
+    try {
+      const results = this.read(
+        `SELECT seqnum, table_name as tableName, rowId, operation, data
+         FROM _synclib_changes
+         WHERE synced = 0
+         ORDER BY seqnum ASC
+         LIMIT ${limit}`
+      );
+
+      return results.map((row) => ({
+        seqnum: row.seqnum as number,
+        tableName: row.tableName as string,
+        rowId: row.rowId as string,
+        operation: row.operation as SynclibOperation,
+        data: row.data as string | null,
+      }));
+    } catch (error) {
+      throw new SynclibException(`Get pending changes failed: ${error}`);
+    }
+  }
+
+  /**
+   * Mark changes as synced up to the given sequence number
+   *
+   * @param seqnum - Sequence number up to and including which to mark as synced
+   */
+  async markSynced(seqnum: number): Promise<void> {
+    this.ensureOpen();
+
+    try {
+      this.db!.run(
+        `UPDATE _synclib_changes SET synced = 1 WHERE seqnum <= ?`,
+        [seqnum]
+      );
+
+      // Save to IndexedDB
+      await this.saveToIndexedDB();
+    } catch (error) {
+      throw new SynclibException(`Mark synced failed: ${error}`);
+    }
+  }
+
+  /**
+   * Delete a specific change by sequence number.
+   * Use this for precise cleanup after server acknowledgment.
+   *
+   * @param seqnum - Sequence number of the change to delete
+   */
+  async deleteChange(seqnum: number): Promise<void> {
+    this.ensureOpen();
+
+    try {
+      this.db!.run(
+        `DELETE FROM _synclib_changes WHERE seqnum = ?`,
+        [seqnum]
+      );
+
+      // Save to IndexedDB
+      await this.saveToIndexedDB();
+    } catch (error) {
+      throw new SynclibException(`Delete change failed: ${error}`);
+    }
+  }
+
+  /**
+   * Subscribe to local change notifications.
+   * Listener is called immediately when write operations occur.
+   *
+   * @param listener - Callback function receiving the change
+   * @returns Unsubscribe function
+   */
+  onLocalChange(listener: (change: Change) => void): () => void {
+    this.localChangeListeners.add(listener);
+    return () => this.localChangeListeners.delete(listener);
+  }
+
+  /**
+   * Begin bulk remote operation mode (transaction)
+   */
+  beginBulkRemote(): void {
+    this.ensureOpen();
+    if (this.inBulkMode) {
+      throw new SynclibException('Already in bulk mode');
+    }
+
+    this.exec('BEGIN TRANSACTION');
+    this.inBulkMode = true;
+  }
+
+  /**
+   * Execute SQL in bulk remote mode
+   *
+   * @param sql - SQL statement to execute
+   */
+  execBulkRemote(sql: string): void {
+    this.ensureOpen();
+    if (!this.inBulkMode) {
+      throw new SynclibException('Not in bulk mode. Call beginBulkRemote() first.');
+    }
+
+    this.exec(sql);
+  }
+
+  /**
+   * End bulk remote mode
+   *
+   * @param rollback - If true, rollback instead of commit
+   */
+  async endBulkRemote(rollback: boolean = false): Promise<void> {
+    this.ensureOpen();
+    if (!this.inBulkMode) {
+      throw new SynclibException('Not in bulk mode');
+    }
+
+    try {
+      if (rollback) {
+        this.exec('ROLLBACK');
+      } else {
+        this.exec('COMMIT');
+        await this.saveToIndexedDB();
+      }
+    } finally {
+      this.inBulkMode = false;
+    }
+  }
+
+  /**
+   * Get current schema version
+   *
+   * @returns Schema version number
+   */
+  getSchemaVersion(): number {
+    this.ensureOpen();
+
+    try {
+      const results = this.read(
+        `SELECT value FROM _synclib_metadata WHERE key = 'schema_version'`
+      );
+
+      if (results.length === 0) {
+        return 0;
+      }
+
+      return parseInt(results[0].value as string, 10) || 0;
+    } catch (error) {
+      throw new SynclibException(`Get schema version failed: ${error}`);
+    }
+  }
+
+  /**
+   * Set schema version
+   *
+   * @param version - Version number to set
+   */
+  async setSchemaVersion(version: number): Promise<void> {
+    this.ensureOpen();
+
+    try {
+      this.db!.run(
+        `INSERT OR REPLACE INTO _synclib_metadata (key, value) VALUES ('schema_version', ?)`,
+        [version.toString()]
+      );
+
+      await this.saveToIndexedDB();
+    } catch (error) {
+      throw new SynclibException(`Set schema version failed: ${error}`);
+    }
+  }
+
+  /**
+   * Get metadata value by key
+   *
+   * @param key - Metadata key
+   * @returns Value or null if not found
+   */
+  getMetadata(key: string): string | null {
+    this.ensureOpen();
+
+    try {
+      const results = this.read(
+        `SELECT value FROM _synclib_metadata WHERE key = ?`,
+        [key]
+      );
+
+      if (results.length === 0) {
+        return null;
+      }
+
+      return results[0].value as string;
+    } catch (error) {
+      throw new SynclibException(`Get metadata failed: ${error}`);
+    }
+  }
+
+  /**
+   * Set metadata value
+   *
+   * @param key - Metadata key
+   * @param value - Value to set
+   */
+  async setMetadata(key: string, value: string): Promise<void> {
+    this.ensureOpen();
+
+    try {
+      this.db!.run(
+        `INSERT OR REPLACE INTO _synclib_metadata (key, value) VALUES (?, ?)`,
+        [key, value]
+      );
+
+      await this.saveToIndexedDB();
+    } catch (error) {
+      throw new SynclibException(`Set metadata failed: ${error}`);
+    }
+  }
+
+  /**
+   * Export database as Uint8Array (for backup/export)
+   *
+   * @returns Database as binary data
+   */
+  export(): Uint8Array {
+    this.ensureOpen();
+    return this.db!.export();
+  }
+
+  /**
+   * Close the database connection
+   */
+  async close(): Promise<void> {
+    if (this.db) {
+      await this.saveToIndexedDB();
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  /**
+   * Check if database is open
+   */
+  get isOpen(): boolean {
+    return this.db !== null;
+  }
+}

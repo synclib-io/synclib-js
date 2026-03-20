@@ -149,7 +149,7 @@ export class MerkleComputer {
       const cols = [primaryKeyColumn, ...hashColumns].join(', ');
       selectSql = `SELECT ${cols} FROM ${tableName} WHERE deleted_at IS NULL ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;
     } else {
-      selectSql = `SELECT * FROM ${tableName} ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;
+      selectSql = `SELECT * FROM ${tableName} WHERE deleted_at IS NULL ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;
     }
 
     const rows = this.db.read(selectSql);
@@ -188,7 +188,7 @@ export class MerkleComputer {
     hashColumns?: string[]
   ): Promise<MerkleInfo> {
     // Get total row count
-    const countResult = this.db.read(`SELECT COUNT(*) as count FROM ${tableName}`);
+    const countResult = this.db.read(`SELECT COUNT(*) as count FROM ${tableName} WHERE deleted_at IS NULL`);
     const rowCount = (countResult[0]?.count as number) || 0;
 
     if (rowCount === 0) {
@@ -234,7 +234,7 @@ export class MerkleComputer {
     hashColumns?: string[]
   ): Promise<string[]> {
     // Get total row count
-    const countResult = this.db.read(`SELECT COUNT(*) as count FROM ${tableName}`);
+    const countResult = this.db.read(`SELECT COUNT(*) as count FROM ${tableName} WHERE deleted_at IS NULL`);
     const rowCount = (countResult[0]?.count as number) || 0;
 
     if (rowCount === 0) {
@@ -272,7 +272,7 @@ export class MerkleComputer {
     const offset = blockIndex * blockSize;
 
     const rows = this.db.read(
-      `SELECT ${primaryKeyColumn} FROM ${tableName} ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`
+      `SELECT ${primaryKeyColumn} FROM ${tableName} WHERE deleted_at IS NULL ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`
     );
 
     return rows.map((row) => String(row[primaryKeyColumn]));

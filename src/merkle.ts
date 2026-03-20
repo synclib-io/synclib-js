@@ -46,21 +46,49 @@ export class MerkleComputer {
   private db: SynclibDatabase;
 
   /**
-   * Columns to skip in hash computation (e.g., JSONB columns).
-   * Changes to these columns are reflected in last_modified_ms instead.
+   * Columns to skip in hash computation.
+   * row_hash: avoid circular dependency (hash including itself).
    */
   private skipColumns: string[];
 
-  constructor(db: SynclibDatabase, skipColumns: string[] = ['document']) {
+  /**
+   * Columns that store JSONB data and need parsing from strings to objects.
+   * The C library recursively sorts JSON keys, so these must be objects (not strings)
+   * to ensure cross-platform consistency.
+   */
+  private jsonbColumns: string[];
+
+  constructor(db: SynclibDatabase, skipColumns: string[] = ['row_hash'], jsonbColumns: string[] = ['document']) {
     this.db = db;
     this.skipColumns = skipColumns;
+    this.jsonbColumns = jsonbColumns;
+  }
+
+  /**
+   * Parse JSONB string columns into objects so the C library can recursively sort keys.
+   */
+  private parseJsonbColumns(row: Record<string, any>): Record<string, any> {
+    if (this.jsonbColumns.length === 0) return row;
+
+    const result = { ...row };
+    for (const col of this.jsonbColumns) {
+      const value = result[col];
+      if (typeof value === 'string' && value.length > 0) {
+        try {
+          result[col] = JSON.parse(value);
+        } catch {
+          // If parsing fails, leave as-is
+        }
+      }
+    }
+    return result;
   }
 
   /**
    * Build sorted JSON from a row object using the shared hash library.
    */
   private getSortedJson(row: Record<string, any>): string {
-    return buildSortedJson(row, this.skipColumns);
+    return buildSortedJson(this.parseJsonbColumns(row), this.skipColumns);
   }
 
   /**
@@ -163,7 +191,8 @@ export class MerkleComputer {
     for (const row of rows) {
       const rowId = String(row[primaryKeyColumn]);
       // When using hashColumns, skip the skipColumns filter (row already has only the right columns)
-      const sortedJson = hashColumns ? buildSortedJson(row, []) : this.getSortedJson(row);
+      const parsed = this.parseJsonbColumns(row);
+      const sortedJson = hashColumns ? buildSortedJson(parsed, []) : buildSortedJson(parsed, this.skipColumns);
       const hash = await this.computeRowHash(rowId, sortedJson);
       rowHashes.push(hash);
     }

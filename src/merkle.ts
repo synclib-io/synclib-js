@@ -166,18 +166,22 @@ export class MerkleComputer {
     blockIndex: number,
     blockSize: number = DEFAULT_BLOCK_SIZE,
     primaryKeyColumn: string = 'id',
-    hashColumns?: string[]
+    hashColumns?: string[],
+    scopedRowIds?: string[]
   ): Promise<BlockHashResult> {
     const offset = blockIndex * blockSize;
+    const scopeFilter = scopedRowIds != null
+      ? `AND ${primaryKeyColumn} IN (${scopedRowIds.map(id => `'${id}'`).join(',') || "'__none__'"})`
+      : '';
 
     // When hashColumns is set, SELECT only id + those columns (very fast)
     // Otherwise SELECT * (existing behavior)
     let selectSql: string;
     if (hashColumns) {
       const cols = [primaryKeyColumn, ...hashColumns].join(', ');
-      selectSql = `SELECT ${cols} FROM ${tableName} WHERE deleted_at IS NULL ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;
+      selectSql = `SELECT ${cols} FROM ${tableName} WHERE deleted_at IS NULL ${scopeFilter} ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;
     } else {
-      selectSql = `SELECT * FROM ${tableName} WHERE deleted_at IS NULL ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;
+      selectSql = `SELECT * FROM ${tableName} WHERE deleted_at IS NULL ${scopeFilter} ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;
     }
 
     const rows = this.db.read(selectSql);
@@ -214,10 +218,14 @@ export class MerkleComputer {
     tableName: string,
     blockSize: number = DEFAULT_BLOCK_SIZE,
     primaryKeyColumn: string = 'id',
-    hashColumns?: string[]
+    hashColumns?: string[],
+    scopedRowIds?: string[]
   ): Promise<MerkleInfo> {
     // Get total row count
-    const countResult = this.db.read(`SELECT COUNT(*) as count FROM ${tableName} WHERE deleted_at IS NULL`);
+    const scopeFilter = scopedRowIds != null
+      ? `AND ${primaryKeyColumn} IN (${scopedRowIds.map(id => `'${id}'`).join(',') || "'__none__'"})`
+      : '';
+    const countResult = this.db.read(`SELECT COUNT(*) as count FROM ${tableName} WHERE deleted_at IS NULL ${scopeFilter}`);
     const rowCount = (countResult[0]?.count as number) || 0;
 
     if (rowCount === 0) {
@@ -234,7 +242,7 @@ export class MerkleComputer {
     // Get all block hashes
     const blockHashes: string[] = [];
     for (let i = 0; i < blockCount; i++) {
-      const result = await this.blockHash(tableName, i, blockSize, primaryKeyColumn, hashColumns);
+      const result = await this.blockHash(tableName, i, blockSize, primaryKeyColumn, hashColumns, scopedRowIds);
       blockHashes.push(result.hash);
     }
 
@@ -260,10 +268,14 @@ export class MerkleComputer {
     tableName: string,
     blockSize: number = DEFAULT_BLOCK_SIZE,
     primaryKeyColumn: string = 'id',
-    hashColumns?: string[]
+    hashColumns?: string[],
+    scopedRowIds?: string[]
   ): Promise<string[]> {
     // Get total row count
-    const countResult = this.db.read(`SELECT COUNT(*) as count FROM ${tableName} WHERE deleted_at IS NULL`);
+    const scopeFilter = scopedRowIds != null
+      ? `AND ${primaryKeyColumn} IN (${scopedRowIds.map(id => `'${id}'`).join(',') || "'__none__'"})`
+      : '';
+    const countResult = this.db.read(`SELECT COUNT(*) as count FROM ${tableName} WHERE deleted_at IS NULL ${scopeFilter}`);
     const rowCount = (countResult[0]?.count as number) || 0;
 
     if (rowCount === 0) {
@@ -276,7 +288,7 @@ export class MerkleComputer {
     // Get all block hashes
     const blockHashes: string[] = [];
     for (let i = 0; i < blockCount; i++) {
-      const result = await this.blockHash(tableName, i, blockSize, primaryKeyColumn, hashColumns);
+      const result = await this.blockHash(tableName, i, blockSize, primaryKeyColumn, hashColumns, scopedRowIds);
       blockHashes.push(result.hash);
     }
 
@@ -296,14 +308,31 @@ export class MerkleComputer {
     tableName: string,
     blockIndex: number,
     blockSize: number = DEFAULT_BLOCK_SIZE,
-    primaryKeyColumn: string = 'id'
+    primaryKeyColumn: string = 'id',
+    scopedRowIds?: string[]
   ): string[] {
     const offset = blockIndex * blockSize;
+    const scopeFilter = scopedRowIds != null
+      ? `AND ${primaryKeyColumn} IN (${scopedRowIds.map(id => `'${id}'`).join(',') || "'__none__'"})`
+      : '';
 
     const rows = this.db.read(
-      `SELECT ${primaryKeyColumn} FROM ${tableName} WHERE deleted_at IS NULL ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`
+      `SELECT ${primaryKeyColumn} FROM ${tableName} WHERE deleted_at IS NULL ${scopeFilter} ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`
     );
 
+    return rows.map((row) => String(row[primaryKeyColumn]));
+  }
+
+  /**
+   * Get all row IDs for a table (excluding soft-deleted).
+   */
+  getAllRowIds(
+    tableName: string,
+    primaryKeyColumn: string = 'id'
+  ): string[] {
+    const rows = this.db.read(
+      `SELECT ${primaryKeyColumn} FROM ${tableName} WHERE deleted_at IS NULL ORDER BY ${primaryKeyColumn}`
+    );
     return rows.map((row) => String(row[primaryKeyColumn]));
   }
 

@@ -6,7 +6,7 @@
  *
  * @example
  * ```typescript
- * import { SynclibDatabase, SynclibOperation } from 'synclib';
+ * import { SynclibDatabase, SynclibOperation } from '@synclib-io/core';
  *
  * // Open a database
  * const db = await SynclibDatabase.open({

@@ -1,7 +1,10 @@
 {
-  "name": "synclib",
+  "name": "@synclib-io/core",
   "version": "0.1.0",
   "description": "TypeScript/JavaScript wrapper for synclib - SQLite with automatic change tracking for syncing",
+  "publishConfig": {
+    "access": "public"
+  },
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
@@ -46,6 +49,6 @@
   "peerDependencies": {},
   "repository": {
     "type": "git",
-    "url": "https://github.com/yourusername/synclib"
+    "url": "https://github.com/synclib-io/synclib"
   }
 }

@@ -23,6 +23,20 @@ export class SynclibDatabase {
   // Local change listeners for reactive notifications
   private localChangeListeners = new Set<(change: Change) => void>();
 
+  // Debounced IndexedDB persistence. `saveToIndexedDB()` serializes the ENTIRE
+  // database (`db.export()`) and rewrites the whole IDB blob — O(db size). Doing
+  // that after EVERY write (every applyRemote, every endBulkRemote batch) made a
+  // streaming sync stall the main thread progressively worse as the local DB
+  // grew: 60 sector batches meant 60 full-DB serializations, each bigger than
+  // the last. Now a burst of writes coalesces into a single save shortly after.
+  // Durability is relaxed by at most `SAVE_DEBOUNCE_MS`; for server-applied rows
+  // that is safe (they re-pull), and `flushSave()` drains synchronously on close
+  // and on page-hide so an exit can't strand a pending write.
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private saveDirty = false;
+  private onHide?: () => void;
+  private static readonly SAVE_DEBOUNCE_MS = 750;
+
   private constructor(config: SynclibConfig) {
     this.config = config;
   }
@@ -85,7 +99,7 @@ export class SynclibDatabase {
     `);
 
     // Save to IndexedDB after initialization
-    await this.saveToIndexedDB();
+    this.scheduleSave();
   }
 
   /**
@@ -167,6 +181,52 @@ export class SynclibDatabase {
   }
 
   /**
+   * Coalesced persistence: schedule ONE `saveToIndexedDB()` per burst of writes
+   * instead of running it on every write. See the field docs for why. A no-op
+   * outside the browser (Node has no IndexedDB); the in-memory DB already holds
+   * the data, so callers never need to await the save.
+   */
+  private scheduleSave(): void {
+    if (typeof window === 'undefined' || !window.indexedDB) return;
+    this.saveDirty = true;
+    if (this.saveTimer !== null) return; // a save is already scheduled — coalesce
+
+    // Register a page-hide flush once, so a debounced write can't be lost when
+    // the tab is backgrounded or closed inside the debounce window.
+    if (!this.onHide && typeof document !== 'undefined') {
+      this.onHide = () => {
+        if (document.visibilityState === 'hidden') void this.flushSave();
+      };
+      document.addEventListener('visibilitychange', this.onHide);
+    }
+
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      if (!this.saveDirty) return;
+      this.saveDirty = false;
+      void this.saveToIndexedDB().catch((e) => {
+        this.saveDirty = true; // let the next write reschedule
+        console.warn('[synclib] debounced save failed:', e);
+      });
+    }, SynclibDatabase.SAVE_DEBOUNCE_MS);
+  }
+
+  /**
+   * Run any pending debounced save immediately. Call before closing the DB or
+   * on page unload so a coalesced write is durable before the handle goes away.
+   */
+  async flushSave(): Promise<void> {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (this.saveDirty) {
+      this.saveDirty = false;
+      await this.saveToIndexedDB();
+    }
+  }
+
+  /**
    * Execute SQL without change tracking (for DDL, schema changes, etc.)
    *
    * @param sql - SQL statement to execute
@@ -235,7 +295,7 @@ export class SynclibDatabase {
       );
 
       // Save to IndexedDB
-      await this.saveToIndexedDB();
+      this.scheduleSave();
 
       // Notify listeners of the local change
       const change: Change = {
@@ -272,7 +332,7 @@ export class SynclibDatabase {
       }
 
       // Save to IndexedDB
-      await this.saveToIndexedDB();
+      this.scheduleSave();
     } catch (error) {
       throw new SynclibException(`Apply remote failed: ${error}`);
     }
@@ -323,7 +383,7 @@ export class SynclibDatabase {
       );
 
       // Save to IndexedDB
-      await this.saveToIndexedDB();
+      this.scheduleSave();
     } catch (error) {
       throw new SynclibException(`Mark synced failed: ${error}`);
     }
@@ -345,7 +405,7 @@ export class SynclibDatabase {
       );
 
       // Save to IndexedDB
-      await this.saveToIndexedDB();
+      this.scheduleSave();
     } catch (error) {
       throw new SynclibException(`Delete change failed: ${error}`);
     }
@@ -406,7 +466,7 @@ export class SynclibDatabase {
         this.exec('ROLLBACK');
       } else {
         this.exec('COMMIT');
-        await this.saveToIndexedDB();
+        this.scheduleSave();
       }
     } finally {
       this.inBulkMode = false;
@@ -450,7 +510,7 @@ export class SynclibDatabase {
         [version.toString()]
       );
 
-      await this.saveToIndexedDB();
+      this.scheduleSave();
     } catch (error) {
       throw new SynclibException(`Set schema version failed: ${error}`);
     }
@@ -496,7 +556,7 @@ export class SynclibDatabase {
         [key, value]
       );
 
-      await this.saveToIndexedDB();
+      this.scheduleSave();
     } catch (error) {
       throw new SynclibException(`Set metadata failed: ${error}`);
     }
@@ -517,7 +577,13 @@ export class SynclibDatabase {
    */
   async close(): Promise<void> {
     if (this.db) {
-      await this.saveToIndexedDB();
+      // Drain any pending debounced save BEFORE the handle closes — a scheduled
+      // save firing after `db.close()` would export a closed database.
+      await this.flushSave();
+      if (this.onHide && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', this.onHide);
+        this.onHide = undefined;
+      }
       this.db.close();
       this.db = null;
     }

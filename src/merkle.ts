@@ -58,7 +58,11 @@ export class MerkleComputer {
    */
   private jsonbColumns: string[];
 
-  constructor(db: SynclibDatabase, skipColumns: string[] = ['row_hash'], jsonbColumns: string[] = ['document']) {
+  // Same skip list as the server's pg_synclib_hash trigger (row_hash, seqnum).
+  // With only row_hash skipped, every row's hash included its seqnum, which
+  // the server leaves out, so every non-empty table mismatched on every check
+  // and LWW repair re-sent all of it.
+  constructor(db: SynclibDatabase, skipColumns: string[] = ['row_hash', 'seqnum'], jsonbColumns: string[] = ['document']) {
     this.db = db;
     this.skipColumns = skipColumns;
     this.jsonbColumns = jsonbColumns;
@@ -87,6 +91,17 @@ export class MerkleComputer {
   /**
    * Build sorted JSON from a row object using the shared hash library.
    */
+  private columnCache = new Map<string, Set<string>>();
+
+  private localColumns(tableName: string): Set<string> {
+    let cols = this.columnCache.get(tableName);
+    if (!cols) {
+      cols = new Set(this.db.read(`PRAGMA table_info(${tableName})`).map((r: any) => String(r.name)));
+      this.columnCache.set(tableName, cols);
+    }
+    return cols;
+  }
+
   private getSortedJson(row: Record<string, any>): string {
     return buildSortedJson(this.parseJsonbColumns(row), this.skipColumns);
   }
@@ -174,11 +189,35 @@ export class MerkleComputer {
       ? `AND ${primaryKeyColumn} IN (${scopedRowIds.map(id => `'${id}'`).join(',') || "'__none__'"})`
       : '';
 
+    // Fast path, same as the Dart client: hash the row_hash values the server
+    // computed and sent with each row. The client never recomputes content,
+    // so stripped (paywalled) documents, server-only columns (embeddings,
+    // scope_ids) and number formatting can't cause a mismatch; a missing,
+    // extra or stale row still does. NULL becomes the '' sentinel, as on the
+    // server, so a row that never got a server hash triggers repair.
+    try {
+      const stored = this.db.read(
+        `SELECT COALESCE(row_hash, '') AS row_hash FROM ${tableName} WHERE deleted_at IS NULL ${scopeFilter} ` +
+          `ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`
+      );
+      if (stored.length > 0) {
+        const hashes = stored.map((r) => String(r.row_hash ?? ''));
+        return { hash: await this.computeBlockHash(hashes), rowCount: hashes.length };
+      }
+    } catch {
+      // No row_hash column (an older local table): hash the row content.
+    }
+
     // When hashColumns is set, SELECT only id + those columns (very fast)
     // Otherwise SELECT * (existing behavior)
     let selectSql: string;
     if (hashColumns) {
-      const cols = [primaryKeyColumn, ...hashColumns].join(', ');
+      // A hashed column this local table lacks (an app created before the
+      // column existed) hashes as null instead of failing the whole table.
+      const present = this.localColumns(tableName);
+      const cols = [primaryKeyColumn, ...hashColumns]
+        .map((c) => (present.has(c) ? c : `NULL AS ${c}`))
+        .join(', ');
       selectSql = `SELECT ${cols} FROM ${tableName} WHERE deleted_at IS NULL ${scopeFilter} ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;
     } else {
       selectSql = `SELECT * FROM ${tableName} WHERE deleted_at IS NULL ${scopeFilter} ORDER BY ${primaryKeyColumn} LIMIT ${blockSize} OFFSET ${offset}`;

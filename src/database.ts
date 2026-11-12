@@ -1,4 +1,5 @@
 import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
+import type { SqliteDriver } from './driver';
 import type {
   Change,
   SynclibConfig,
@@ -15,7 +16,12 @@ import { SynclibException } from './types';
  * all write operations for syncing across devices/clients.
  */
 export class SynclibDatabase {
-  private db: SqlJsDatabase | null = null;
+  // The SQLite underneath: sql.js in a browser (open), or any synchronous
+  // SQLite through a driver (openWith), such as expo-sqlite on a phone.
+  private db: SqliteDriver | null = null;
+  // Only the sql.js database lives in memory and is saved to IndexedDB; a
+  // driver's database is already durable (a file on the device).
+  private persistToIndexedDB = false;
   private config: SynclibConfig;
   private inBulkMode = false;
   private static sqlJsInstance: any = null;
@@ -54,6 +60,18 @@ export class SynclibDatabase {
   }
 
   /**
+   * Open on a SQLite of your own: anything with the synchronous SqliteDriver
+   * calls (see `@synclib-io/core/expo` for expo-sqlite). Nothing is saved to
+   * IndexedDB; the driver's database is its own storage.
+   */
+  static openWith(driver: SqliteDriver, config: SynclibConfig): SynclibDatabase {
+    const instance = new SynclibDatabase(config);
+    instance.db = driver;
+    instance.createSynclibTables();
+    return instance;
+  }
+
+  /**
    * Initialize the database and create required tables
    */
   private async initialize(): Promise<void> {
@@ -72,12 +90,20 @@ export class SynclibDatabase {
     // Try to load existing database from IndexedDB
     const savedDb = await this.loadFromIndexedDB();
 
-    if (savedDb) {
-      this.db = new SynclibDatabase.sqlJsInstance.Database(savedDb);
-    } else {
-      this.db = new SynclibDatabase.sqlJsInstance.Database();
-    }
+    const sqlJsDb: SqlJsDatabase = savedDb
+      ? new SynclibDatabase.sqlJsInstance.Database(savedDb)
+      : new SynclibDatabase.sqlJsInstance.Database();
+    this.db = sqlJsDriver(sqlJsDb);
+    this.persistToIndexedDB = true;
 
+    this.createSynclibTables();
+
+    // Save to IndexedDB after initialization
+    this.scheduleSave();
+  }
+
+  /** The change log and metadata tables, created if they don't exist. */
+  private createSynclibTables(): void {
     // Create synclib tables if they don't exist
     // Note: Using table_name instead of "table" to avoid SQLite reserved keyword issues
     this.exec(`
@@ -97,9 +123,6 @@ export class SynclibDatabase {
         value TEXT NOT NULL
       )
     `);
-
-    // Save to IndexedDB after initialization
-    this.scheduleSave();
   }
 
   /**
@@ -141,7 +164,7 @@ export class SynclibDatabase {
    * Save database to IndexedDB
    */
   private async saveToIndexedDB(): Promise<void> {
-    if (typeof window === 'undefined' || !window.indexedDB || !this.db) {
+    if (typeof window === 'undefined' || !window.indexedDB || !this.db || !this.db.export) {
       return;
     }
 
@@ -187,6 +210,7 @@ export class SynclibDatabase {
    * the data, so callers never need to await the save.
    */
   private scheduleSave(): void {
+    if (!this.persistToIndexedDB) return;
     if (typeof window === 'undefined' || !window.indexedDB) return;
     this.saveDirty = true;
     if (this.saveTimer !== null) return; // a save is already scheduled — coalesce
@@ -250,20 +274,7 @@ export class SynclibDatabase {
   read(sql: string, params?: any[]): Array<Record<string, any>> {
     this.ensureOpen();
     try {
-      const results: Array<Record<string, any>> = [];
-      const stmt = this.db!.prepare(sql);
-
-      if (params && params.length > 0) {
-        stmt.bind(params);
-      }
-
-      while (stmt.step()) {
-        const row = stmt.getAsObject();
-        results.push(row);
-      }
-
-      stmt.free();
-      return results;
+      return this.db!.all(sql, params);
     } catch (error) {
       throw new SynclibException(`Read failed: ${error}`);
     }
@@ -569,6 +580,9 @@ export class SynclibDatabase {
    */
   export(): Uint8Array {
     this.ensureOpen();
+    if (!this.db!.export) {
+      throw new SynclibException('This database has no export: it is stored by its driver');
+    }
     return this.db!.export();
   }
 
@@ -595,4 +609,35 @@ export class SynclibDatabase {
   get isOpen(): boolean {
     return this.db !== null;
   }
+}
+
+/**
+ * sql.js as a SqliteDriver. `run` with no parameters runs every statement in
+ * the string (sql.js `run`), as `exec` callers rely on; reads go through a
+ * prepared statement, one object per row.
+ */
+function sqlJsDriver(db: SqlJsDatabase): SqliteDriver {
+  return {
+    run(sql, params) {
+      if (params && params.length > 0) db.run(sql, params as any);
+      else db.run(sql);
+    },
+    all(sql, params) {
+      const rows: Array<Record<string, any>> = [];
+      const stmt = db.prepare(sql);
+      try {
+        if (params && params.length > 0) stmt.bind(params as any);
+        while (stmt.step()) rows.push(stmt.getAsObject());
+      } finally {
+        stmt.free();
+      }
+      return rows;
+    },
+    close() {
+      db.close();
+    },
+    export() {
+      return db.export();
+    },
+  };
 }

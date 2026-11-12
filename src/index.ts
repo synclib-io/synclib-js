@@ -42,6 +42,7 @@
  */
 
 export { SynclibDatabase } from './database';
+export type { SqliteDriver } from './driver';
 export {
   SynclibOperation,
   SynclibException,
@@ -57,9 +58,10 @@ export {
   type BlockHashResult,
 } from './merkle';
 
-// Cross-platform hash functions (WASM-based)
+// Cross-platform hash functions (WASM, or plain JavaScript via useJsHasher)
 export {
   initSynclibHash,
+  useJsHasher,
   isInitialized,
   sha256Hex,
   buildSortedJson,

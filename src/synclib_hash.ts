@@ -10,6 +10,8 @@
  * - Merkle root: Binary tree of block hashes, odd node passed up as-is
  */
 
+import * as js from './js_hash';
+
 // Type definitions for the WASM module
 interface SynclibHashModule {
   _malloc(size: number): number;
@@ -37,6 +39,18 @@ interface SynclibHashModule {
 type ModuleLoader = () => Promise<SynclibHashModule>;
 
 let wasmModule: SynclibHashModule | null = null;
+
+// The plain JavaScript hasher (./js_hash), for runtimes without WebAssembly
+// (React Native's Hermes). Same output as the WASM module, byte for byte.
+let jsBackend = false;
+
+/**
+ * Hash with plain JavaScript instead of the WASM module. Used where there's no
+ * WebAssembly or no document to load it into; browsers keep the WASM build.
+ */
+export function useJsHasher(): void {
+  jsBackend = true;
+}
 let modulePromise: Promise<SynclibHashModule> | null = null;
 
 /**
@@ -60,7 +74,7 @@ export async function initSynclibHash(loader: ModuleLoader): Promise<void> {
  * Check if the WASM module is initialized.
  */
 export function isInitialized(): boolean {
-  return wasmModule !== null;
+  return jsBackend || wasmModule !== null;
 }
 
 /**
@@ -70,6 +84,7 @@ export function isInitialized(): boolean {
  * @returns 64-character lowercase hex string
  */
 export function sha256Hex(data: string): string {
+  if (jsBackend) return js.sha256Hex(data);
   if (!wasmModule) {
     throw new Error('WASM module not initialized. Call initSynclibHash() first.');
   }
@@ -98,6 +113,7 @@ export function sha256Hex(data: string): string {
  * @returns Sorted JSON string
  */
 export function buildSortedJson(obj: Record<string, any>, skipKeys: string[] = []): string {
+  if (jsBackend) return js.buildSortedJson(obj, skipKeys);
   if (!wasmModule) {
     throw new Error('WASM module not initialized. Call initSynclibHash() first.');
   }
@@ -162,6 +178,7 @@ export function buildSortedJson(obj: Record<string, any>, skipKeys: string[] = [
  * @returns 64-character lowercase hex hash
  */
 export function rowHash(rowId: string, sortedJson: string): string {
+  if (jsBackend) return js.rowHash(rowId, sortedJson);
   if (!wasmModule) {
     throw new Error('WASM module not initialized. Call initSynclibHash() first.');
   }
@@ -212,6 +229,7 @@ export function rowHashFromObject(
  * @returns 64-character lowercase hex hash
  */
 export function blockHash(rowHashes: string[]): string {
+  if (jsBackend) return js.blockHash(rowHashes);
   if (!wasmModule) {
     throw new Error('WASM module not initialized. Call initSynclibHash() first.');
   }
@@ -261,6 +279,7 @@ export function blockHash(rowHashes: string[]): string {
  * @returns 64-character lowercase hex hash (or empty string if no blocks)
  */
 export function merkleRoot(blockHashes: string[]): string {
+  if (jsBackend) return js.merkleRoot(blockHashes);
   if (!wasmModule) {
     throw new Error('WASM module not initialized. Call initSynclibHash() first.');
   }

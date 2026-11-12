@@ -1,15 +1,52 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import { join } from 'path';
+import initSqlJs from 'sql.js';
 import { SynclibDatabase } from './database';
+import { openExpoDatabase, type ExpoSQLiteDatabaseLike } from './expo';
 import { SynclibOperation, SynclibException } from './types';
 
-describe('SynclibDatabase', () => {
+// sql.js's own WASM, from node_modules (its default is a URL Node can't open).
+const sqlWasm = join(__dirname, '..', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
+
+/** The web path: sql.js, saved to IndexedDB where there is one. */
+const openWeb = (name: string) => SynclibDatabase.open({ databaseName: name, wasmUrl: sqlWasm });
+
+/**
+ * The phone path: a driver over an object shaped like expo-sqlite's
+ * SQLiteDatabase (execSync, runSync, getAllSync, closeSync), backed here by
+ * sql.js so it runs in Node.
+ */
+async function openExpoShaped(name: string): Promise<SynclibDatabase> {
+  const SQL = await initSqlJs({ locateFile: () => sqlWasm });
+  const raw = new SQL.Database();
+  const like: ExpoSQLiteDatabaseLike = {
+    execSync: (source) => void raw.exec(source),
+    runSync: (source, params) => raw.run(source, params as any),
+    getAllSync: (source, params) => {
+      const stmt = raw.prepare(source);
+      const rows: any[] = [];
+      try {
+        if (params.length > 0) stmt.bind(params as any);
+        while (stmt.step()) rows.push(stmt.getAsObject());
+      } finally {
+        stmt.free();
+      }
+      return rows;
+    },
+    closeSync: () => raw.close(),
+  };
+  return openExpoDatabase(() => like, { databaseName: name });
+}
+
+describe.each([
+  ['sql.js (web)', openWeb],
+  ['a driver, as on a phone', openExpoShaped],
+] as const)('SynclibDatabase on %s', (_engine, open) => {
   let db: SynclibDatabase;
 
   beforeEach(async () => {
     // Create a new database for each test
-    db = await SynclibDatabase.open({
-      databaseName: `test-${Date.now()}.db`,
-    });
+    db = await open(`test-${Date.now()}.db`);
   });
 
   it('should create a database and initialize tables', async () => {
@@ -188,9 +225,14 @@ describe('SynclibDatabase', () => {
     db.exec(`CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT)`);
     db.exec(`INSERT INTO users (id, name) VALUES ('1', 'Test')`);
 
-    const exported = db.export();
-    expect(exported).toBeInstanceOf(Uint8Array);
-    expect(exported.length).toBeGreaterThan(0);
+    if (open === openWeb) {
+      const exported = db.export();
+      expect(exported).toBeInstanceOf(Uint8Array);
+      expect(exported.length).toBeGreaterThan(0);
+    } else {
+      // A driver's database is a file it keeps itself; there is nothing to export.
+      expect(() => db.export()).toThrow(/stored by its driver/);
+    }
   });
 
   it('should throw exception for operations on closed database', async () => {

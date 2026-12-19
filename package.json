@@ -1,6 +1,6 @@
 {
   "name": "@synclib-io/core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "TypeScript/JavaScript wrapper for synclib - SQLite with automatic change tracking for syncing",
   "publishConfig": {
     "access": "public"

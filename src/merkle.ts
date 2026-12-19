@@ -57,25 +57,31 @@ export class MerkleComputer {
    * to ensure cross-platform consistency.
    */
   private jsonbColumns: string[];
+  private jsonbColumnsExplicit: boolean;
 
   // Same skip list as the server's pg_synclib_hash trigger (row_hash, seqnum).
   // With only row_hash skipped, every row's hash included its seqnum, which
   // the server leaves out, so every non-empty table mismatched on every check
   // and LWW repair re-sent all of it.
-  constructor(db: SynclibDatabase, skipColumns: string[] = ['row_hash', 'seqnum'], jsonbColumns: string[] = ['document']) {
+  constructor(db: SynclibDatabase, skipColumns: string[] = ['row_hash', 'seqnum'], jsonbColumns?: string[]) {
     this.db = db;
     this.skipColumns = skipColumns;
-    this.jsonbColumns = jsonbColumns;
+    this.jsonbColumnsExplicit = jsonbColumns !== undefined;
+    this.jsonbColumns = jsonbColumns ?? ['document'];
   }
 
   /**
    * Parse JSONB string columns into objects so the C library can recursively sort keys.
+   * When jsonbColumns was not explicitly passed, inspects PRAGMA table_info for
+   * BLOB/JSONB columns (plus `document` if present) so columnar tables with
+   * JSON/list columns hash identically without hardcoding `document`.
    */
-  private parseJsonbColumns(row: Record<string, any>): Record<string, any> {
-    if (this.jsonbColumns.length === 0) return row;
+  private parseJsonbColumns(row: Record<string, any>, tableName?: string): Record<string, any> {
+    const cols = tableName ? this.jsonbColumnsFor(tableName) : this.jsonbColumns;
+    if (cols.length === 0) return row;
 
     const result = { ...row };
-    for (const col of this.jsonbColumns) {
+    for (const col of cols) {
       const value = result[col];
       if (typeof value === 'string' && value.length > 0) {
         try {
@@ -92,6 +98,29 @@ export class MerkleComputer {
    * Build sorted JSON from a row object using the shared hash library.
    */
   private columnCache = new Map<string, Set<string>>();
+  private jsonbColumnCache = new Map<string, string[]>();
+
+  invalidateColumnCache(): void {
+    this.columnCache.clear();
+    this.jsonbColumnCache.clear();
+  }
+
+  private jsonbColumnsFor(tableName: string): string[] {
+    if (this.jsonbColumnsExplicit) return this.jsonbColumns;
+    let cached = this.jsonbColumnCache.get(tableName);
+    if (!cached) {
+      const pragma = this.db.read(`PRAGMA table_info(${tableName})`);
+      cached = pragma
+        .filter((r: any) => {
+          const name = String(r.name ?? '').toLowerCase();
+          const type = String(r.type ?? '').toUpperCase();
+          return name === 'document' || type.includes('JSON') || type.includes('BLOB');
+        })
+        .map((r: any) => String(r.name));
+      this.jsonbColumnCache.set(tableName, cached);
+    }
+    return cached;
+  }
 
   private localColumns(tableName: string): Set<string> {
     let cols = this.columnCache.get(tableName);
@@ -102,8 +131,8 @@ export class MerkleComputer {
     return cols;
   }
 
-  private getSortedJson(row: Record<string, any>): string {
-    return buildSortedJson(this.parseJsonbColumns(row), this.skipColumns);
+  private getSortedJson(row: Record<string, any>, tableName?: string): string {
+    return buildSortedJson(this.parseJsonbColumns(row, tableName), this.skipColumns);
   }
 
   /**
@@ -161,7 +190,7 @@ export class MerkleComputer {
     }
 
     const row = rows[0];
-    const sortedJson = this.getSortedJson(row);
+    const sortedJson = this.getSortedJson(row, tableName);
     return this.computeRowHash(rowId, sortedJson);
   }
 
@@ -234,7 +263,7 @@ export class MerkleComputer {
     for (const row of rows) {
       const rowId = String(row[primaryKeyColumn]);
       // When using hashColumns, skip the skipColumns filter (row already has only the right columns)
-      const parsed = this.parseJsonbColumns(row);
+      const parsed = this.parseJsonbColumns(row, tableName);
       const sortedJson = hashColumns ? buildSortedJson(parsed, []) : buildSortedJson(parsed, this.skipColumns);
       const hash = await this.computeRowHash(rowId, sortedJson);
       rowHashes.push(hash);
